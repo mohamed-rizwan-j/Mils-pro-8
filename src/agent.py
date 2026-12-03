@@ -137,6 +137,53 @@ def _valid_http_url(url: Any) -> bool:
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
+def _run_observed_tool(name: str, query: str, operation: Callable[[], Any]) -> Any:
+    """Record an actual tool invocation as a child observation when a root is active."""
+    if not (os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY")):
+        return operation()
+    try:
+        from opentelemetry import trace
+        has_active_span = trace.get_current_span().get_span_context().is_valid
+    except Exception:
+        has_active_span = False
+    if not has_active_span:
+        return operation()
+    context = None
+    try:
+        from langfuse import get_client
+        client = get_client()
+        context = client.start_as_current_observation(
+            as_type="tool", name=name, input={"query": query})
+    except Exception:
+        context = None
+    if context is None:
+        # Instrumentation setup cannot prevent an otherwise valid assistant tool call.
+        return operation()
+    try:
+        observation = context.__enter__()
+    except Exception:
+        return operation()
+    import sys
+    try:
+        result = operation()
+        try:
+            observation.update(output=result)
+        except Exception:
+            pass
+        return result
+    except BaseException as exc:
+        try:
+            observation.update(level="ERROR", status_message=type(exc).__name__)
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            context.__exit__(*sys.exc_info())
+        except Exception:
+            pass
+
+
 def _has_attribution_name(text: str) -> bool:
     return bool(re.search(
         r"\b(?:by\s+)?[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\s+(?:et\s+al\.?|introduced|proposed|authored|created)\b|"
@@ -269,8 +316,8 @@ def validate_trace(result: dict[str, Any]) -> None:
     if not source_set.issubset(listed):
         raise ValueError("The Sources section must list every tool-returned source URL.")
     for step, item in enumerate(result["trace"], start=1):
-        if set(item) != {"step", "tool", "input"} or item["step"] != step:
-            raise ValueError("Trace steps must be sequential and contain step, tool, and input only.")
+        if set(item) != {"step", "tool", "input", "output"} or item["step"] != step:
+            raise ValueError("Trace steps must be sequential and contain step, tool, input, and output.")
 
 
 class ResearchAgent:
@@ -335,10 +382,11 @@ class ResearchAgent:
                 raise ValueError("Seeded SerpAPI queries cannot be empty.")
             try:
                 if self.search_fn is serpapi_search:
-                    output = json.loads(search_tool.invoke({"query": query}))
+                    output = json.loads(_run_observed_tool(
+                        "serpapi_search", query, lambda: search_tool.invoke({"query": query})))
                 else:
                     searches += 1
-                    output = self.search_fn(query)
+                    output = _run_observed_tool("serpapi_search", query, lambda: self.search_fn(query))
                 outputs.append(output)
                 if isinstance(output, dict) and not output.get("error"):
                     successes.add("serpapi_search")
@@ -442,9 +490,9 @@ class ResearchAgent:
                 try:
                     if name == "serpapi_search":
                         searches += 1
-                        output = self.search_fn(query)
+                        output = _run_observed_tool(name, query, lambda: self.search_fn(query))
                     elif name == "wikipedia":
-                        output = self.wikipedia_fn(query)
+                        output = _run_observed_tool(name, query, lambda: self.wikipedia_fn(query))
                     else:
                         raise ToolFailure("The model requested an unregistered tool.")
                     outputs.append(output)
@@ -501,7 +549,7 @@ class ResearchAgent:
             "student_number": student_number,
             "report": report,
             "sources": sources,
-            "trace": [{k: x[k] for k in ("step", "tool", "input")} for x in calls],
+            "trace": [{k: x[k] for k in ("step", "tool", "input", "output")} for x in calls],
         }
         self._save_run(run_id, task, student_number, started, report, calls)
         if report_complete and not missing and len(sources) >= 2:
