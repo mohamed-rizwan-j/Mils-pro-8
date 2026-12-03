@@ -17,3 +17,25 @@ data/**/*.db
 *.db-shm
 *.tmp
 data/serpapi_search_cache.json
+# Local credential files and private key material
+credentials.json
+**/credentials.json
+secrets.json
+**/secrets.json
+*.pem
+*.key
+
+# Additional tool and test caches
+env/
+ENV/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+.tox/
+.nox/
+.cache/
+**/.cache/
+htmlcov/
+.coverage
+.coverage.*
+*.log

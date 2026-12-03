@@ -29,6 +29,30 @@ class Reply:
     streamed: bool = False
     chunks: int = 0
     latency_ms: int = 0
+    usage: dict[str, int] | None = None
+
+
+def _token_usage(value: Any) -> dict[str, int] | None:
+    """Extract provider-reported prompt/completion counts without estimating."""
+    if value is None:
+        return None
+    def read(*names: str):
+        for name in names:
+            item = value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+            if item is not None:
+                return item
+        return None
+    prompt = read("prompt_tokens", "input_tokens", "prompt_eval_count", "tokens_in")
+    completion = read("completion_tokens", "output_tokens", "eval_count", "tokens_out")
+    if prompt is None or completion is None:
+        return None
+    try:
+        prompt, completion = int(prompt), int(completion)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if prompt < 0 or completion < 0:
+        return None
+    return {"tokens_in": prompt, "tokens_out": completion}
 
 
 class RunLog:
@@ -103,6 +127,60 @@ class LLMClient:
         )
         self.create = self._client.chat.completions.create
         self.log = log or RunLog()
+        self.usage = {"tokens_in": 0, "tokens_out": 0}
+        self.usage_available = False
+        self.usage_calls = 0
+
+    def _record_usage(self, usage: Any) -> None:
+        parsed = _token_usage(usage)
+        if parsed is not None:
+            self.usage["tokens_in"] += parsed["tokens_in"]
+            self.usage["tokens_out"] += parsed["tokens_out"]
+            self.usage_available = True
+            self.usage_calls += 1
+
+    def _langfuse_generation(self, messages: list[dict[str, Any]]):
+        """Create a generation only inside the evaluation's active root trace."""
+        if not (os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY")):
+            return None
+        try:
+            from opentelemetry import trace
+            if not trace.get_current_span().get_span_context().is_valid:
+                return None
+            from langfuse import get_client
+            client = get_client()
+            context = client.start_as_current_observation(
+                as_type="generation", name="llm-chat", model=self.model, input=messages)
+            return client, context, context.__enter__()
+        except Exception:
+            # Tracing is observational; assistant behavior stays available. The
+            # enclosing evaluation trace still has to pass Cloud verification.
+            return None
+
+    @staticmethod
+    def _finish_langfuse_generation(generation: Any, reply: Reply | None,
+                                    error: BaseException | None = None) -> None:
+        if generation is None:
+            return
+        _client, context, span = generation
+        try:
+            if error is not None:
+                span.update(level="ERROR", status_message=type(error).__name__)
+            elif reply is not None:
+                usage = None
+                if reply.usage:
+                    usage = {"input_tokens": reply.usage["tokens_in"],
+                             "output_tokens": reply.usage["tokens_out"]}
+                span.update(output={"content": reply.content, "tool_calls": reply.tool_calls},
+                            usage_details=usage)
+        except Exception:
+            pass
+        finally:
+            try:
+                context.__exit__(type(error) if error else None, error,
+                                 error.__traceback__ if error else None)
+            except Exception:
+                pass
 
     def _call(self, **kwargs: Any) -> Any:
         for attempt in range(1, self.max_attempts + 1):
@@ -131,6 +209,22 @@ class LLMClient:
         stream: bool = True,
         on_token: Callable[[str], None] | None = None,
     ) -> Reply:
+        generation = self._langfuse_generation(messages)
+        try:
+            reply = self._chat_impl(messages, tools=tools, stream=stream, on_token=on_token)
+        except BaseException as exc:
+            self._finish_langfuse_generation(generation, None, exc)
+            raise
+        self._finish_langfuse_generation(generation, reply)
+        return reply
+
+    def _chat_impl(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        stream: bool = True,
+        on_token: Callable[[str], None] | None = None,
+    ) -> Reply:
         started = time.perf_counter()
         params: dict[str, Any] = {"messages": messages, "stream": stream}
         if tools:
@@ -139,6 +233,8 @@ class LLMClient:
 
         if not stream:
             response = self._call(**params)
+            self._record_usage(getattr(response, "usage", None))
+            reply.usage = _token_usage(getattr(response, "usage", None))
             choices = getattr(response, "choices", None) or []
             if choices:
                 message = choices[0].message
@@ -154,6 +250,10 @@ class LLMClient:
             last_model: str | None = None
             for chunk in self._call(**params):
                 reply.chunks += 1
+                usage = _token_usage(getattr(chunk, "usage", None))
+                if usage is not None:
+                    # Streaming providers usually attach usage once, on their final chunk.
+                    reply.usage = usage
                 last_model = getattr(chunk, "model", None) or last_model
                 choices = getattr(chunk, "choices", None) or []
                 if not choices:
@@ -180,6 +280,7 @@ class LLMClient:
                 for _, call in sorted(calls_by_index.items())
             ]
             reply.model = last_model or self.model
+            self._record_usage(reply.usage)
 
         reply.latency_ms = int((time.perf_counter() - started) * 1000)
         return reply

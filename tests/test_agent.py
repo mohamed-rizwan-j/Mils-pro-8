@@ -54,7 +54,11 @@ def test_two_tools_execute_report_and_sqlite_trace(tmp_path):
     with sqlite3.connect(db) as c:
         assert c.execute("SELECT COUNT(*) FROM runs").fetchone()[0]==1
         assert c.execute("SELECT step_no,tool FROM steps ORDER BY step_no").fetchall()==[(1,"serpapi_search"),(2,"wikipedia")]
-        assert SEARCH_URL in c.execute("SELECT output FROM steps WHERE step_no=1").fetchone()[0]
+        rows=c.execute("SELECT step_no,tool,input,output FROM steps ORDER BY step_no").fetchall()
+        for row, trace_step in zip(rows, result["trace"]):
+            assert json.loads(row[3]) == trace_step["output"]
+            assert (row[0],row[1],row[2]) == (trace_step["step"],trace_step["tool"],trace_step["input"])
+        assert SEARCH_URL in rows[0][3]
 
 def test_tool_and_search_limits_enforced(tmp_path,monkeypatch):
     calls=[tool_call("serpapi_search",f"s{i}",f"query {i}") for i in range(3)]
@@ -146,13 +150,13 @@ def test_cache_reuses_real_results_without_second_search(monkeypatch,tmp_path):
     assert "test-key" not in path.read_text(encoding="utf-8")
 
 def test_trace_validator_rejects_missing_required_tool():
-    result={"run_id":"r","task":"t","student_number":"s","report":long_report(),"sources":[SEARCH_URL,WIKI_URL],"trace":[{"step":1,"tool":"serpapi_search","input":"x"}]}
+    result={"run_id":"r","task":"t","student_number":"s","report":long_report(),"sources":[SEARCH_URL,WIKI_URL],"trace":[{"step":1,"tool":"serpapi_search","input":"x","output":{}}]}
     with pytest.raises(ValueError,match="missing a required research tool"):
         agent.validate_trace(result)
 
 def test_trace_validator_rejects_uncited_claim():
     report="This claim has no citation. "*100+"\n\nSources:\n"+SEARCH_URL+"\n"+WIKI_URL
-    result={"run_id":"r","task":"t","student_number":"s","report":report,"sources":[SEARCH_URL,WIKI_URL],"trace":[{"step":1,"tool":"serpapi_search","input":"x"},{"step":2,"tool":"wikipedia","input":"x"}]}
+    result={"run_id":"r","task":"t","student_number":"s","report":report,"sources":[SEARCH_URL,WIKI_URL],"trace":[{"step":1,"tool":"serpapi_search","input":"x","output":{}},{"step":2,"tool":"wikipedia","input":"x","output":{}}]}
     with pytest.raises(ValueError,match="Every report sentence"):
         agent.validate_trace(result)
 
@@ -206,6 +210,7 @@ def test_seeded_serpapi_evidence_is_passed_and_logged(tmp_path):
     with sqlite3.connect(db) as c:
         rows=c.execute("SELECT step_no,tool,input,output FROM steps WHERE run_id=? ORDER BY step_no",(result["run_id"],)).fetchall()
         assert [(n,t,i) for n,t,i,_ in rows]==[(x["step"],x["tool"],x["input"]) for x in result["trace"]]
+        assert [json.loads(row[3]) for row in rows]==[item["output"] for item in result["trace"]]
         assert "Authors: Patrick Lewis" in rows[0][3]
 
 def test_rag_author_report_requires_and_cites_actual_search_evidence():
